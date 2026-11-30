@@ -893,3 +893,126 @@ func TestRouter_TtsRoutesByModel(t *testing.T) {
 		t.Fatalf("tts requests leaked to llm=%d fallback=%d", len(llm.calls), len(fallback.calls))
 	}
 }
+
+// twoVideoRouter builds a router with two video services (ltx-2 and ltx-2.5).
+func twoVideoRouter(t *testing.T) (r *Router, ltx2, ltx25, fallback *fakeUpstream) {
+	t.Helper()
+	ltx2 = newFakeUpstream(t, "ltx2")
+	ltx25 = newFakeUpstream(t, "ltx25")
+	fallback = newFakeUpstream(t, "fallback")
+	m := &manifest.Manifest{
+		SchemaVersion: 1,
+		Agent:         manifest.Agent{Name: "club-host"},
+		Hosts: []manifest.Host{{
+			ID: "rig-a",
+			Services: []manifest.Service{
+				{Name: "ltx2", Type: "video", Engine: "other", URL: ltx2.URL().String(), Models: []manifest.Model{{ID: "ltx-2"}}},
+				{Name: "ltx25", Type: "video", Engine: "other", URL: ltx25.URL().String(), Models: []manifest.Model{{ID: "ltx-2.5"}}},
+			},
+		}},
+	}
+	return New(m, fallback.URL()), ltx2, ltx25, fallback
+}
+
+func postVideo(r *Router, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/videos/generations", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+// With two video services on one agent, each model's request must reach the
+// service that serves it — not whichever was discovered first.
+func TestRouter_RoutesVideosByModel(t *testing.T) {
+	r, ltx2, ltx25, fallback := twoVideoRouter(t)
+
+	body25 := `{"model":"ltx-2.5","prompt":"a fox in snow"}`
+	w := postVideo(r, body25)
+	if w.Code != http.StatusOK {
+		t.Fatalf("ltx-2.5 status %d: %s", w.Code, w.Body.String())
+	}
+	if len(ltx25.calls) != 1 || len(ltx2.calls) != 0 {
+		t.Fatalf("ltx-2.5 request went to ltx2=%d ltx25=%d", len(ltx2.calls), len(ltx25.calls))
+	}
+	if !strings.HasSuffix(ltx25.calls[0].path, "/generate") || ltx25.calls[0].body != body25 {
+		t.Fatalf("ltx-2.5 request not forwarded verbatim to /generate: %+v", ltx25.calls[0])
+	}
+	if got := w.Header().Get("X-Inference-Club-Backend"); got != "ltx25" {
+		t.Fatalf("backend header = %q, want ltx25", got)
+	}
+
+	w = postVideo(r, `{"model":"ltx-2","prompt":"a fox in snow"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("ltx-2 status %d: %s", w.Code, w.Body.String())
+	}
+	if len(ltx2.calls) != 1 || len(ltx25.calls) != 1 {
+		t.Fatalf("ltx-2 request went to ltx2=%d ltx25=%d", len(ltx2.calls), len(ltx25.calls))
+	}
+	if got := w.Header().Get("X-Inference-Club-Backend"); got != "ltx2" {
+		t.Fatalf("backend header = %q, want ltx2", got)
+	}
+	if len(fallback.calls) != 0 {
+		t.Fatalf("video requests leaked to fallback=%d", len(fallback.calls))
+	}
+}
+
+// An unknown (or missing) model with several video services is refused, not
+// rendered by an arbitrary one.
+func TestRouter_VideoUnknownModelWithSeveralBackends404s(t *testing.T) {
+	r, ltx2, ltx25, fallback := twoVideoRouter(t)
+
+	for _, body := range []string{
+		`{"model":"ltx-9","prompt":"a fox in snow"}`,
+		`{"model":"model-a","prompt":"a fox in snow"}`,
+		`{"prompt":"a fox in snow"}`,
+	} {
+		w := postVideo(r, body)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("body %s: status %d, want 404", body, w.Code)
+		}
+		if msg := w.Body.String(); !strings.Contains(msg, "ltx-2, ltx-2.5") {
+			t.Fatalf("body %s: error does not list the available models: %s", body, msg)
+		}
+	}
+	if msg := postVideo(r, `{"model":"ltx-9"}`).Body.String(); !strings.Contains(msg, "ltx-9") {
+		t.Fatalf("error does not name the unknown model: %s", msg)
+	}
+	if len(ltx2.calls)+len(ltx25.calls)+len(fallback.calls) != 0 {
+		t.Fatalf("refused request reached an upstream: ltx2=%d ltx25=%d fallback=%d",
+			len(ltx2.calls), len(ltx25.calls), len(fallback.calls))
+	}
+}
+
+// With exactly one video service, a missing model, an unknown model and a
+// model served by a non-video service all land on it, as before.
+func TestRouter_VideoSingleBackendIsTheFallback(t *testing.T) {
+	llm := newFakeUpstream(t, "llm")
+	vid := newFakeUpstream(t, "vid")
+	fallback := newFakeUpstream(t, "fallback")
+	m := &manifest.Manifest{
+		SchemaVersion: 1,
+		Agent:         manifest.Agent{Name: "club-host"},
+		Hosts: []manifest.Host{{
+			ID: "rig-a",
+			Services: []manifest.Service{
+				{Name: "vllm", Engine: "vllm", URL: llm.URL().String(), Models: []manifest.Model{{ID: "model-a"}}},
+				{Name: "ltx", Type: "video", Engine: "other", URL: vid.URL().String(), Models: []manifest.Model{{ID: "ltx-2"}}},
+			},
+		}},
+	}
+	r := New(m, fallback.URL())
+
+	for _, body := range []string{
+		`{"prompt":"p"}`,
+		`{"model":"ltx-9","prompt":"p"}`,
+		`{"model":"model-a","prompt":"p"}`,
+	} {
+		if w := postVideo(r, body); w.Code != http.StatusOK {
+			t.Fatalf("body %s: status %d", body, w.Code)
+		}
+	}
+	if len(vid.calls) != 3 || len(llm.calls) != 0 || len(fallback.calls) != 0 {
+		t.Fatalf("vid=%d llm=%d fallback=%d, want 3/0/0", len(vid.calls), len(llm.calls), len(fallback.calls))
+	}
+}

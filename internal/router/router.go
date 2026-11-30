@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -75,12 +76,15 @@ type backend struct {
 // It is immutable once built; SIGHUP reloads should construct a new
 // Router and atomically swap it in (see main.go).
 type Router struct {
-	fallback     *backend
-	backends     []*backend // ordered, deduped by URL
-	byModel      map[string]*backend
-	modelType    map[string]string   // served model id → service type
-	byType       map[string]*backend // service type ("stt"/"tts") → first backend
-	manifestData modelsResponse      // pre-built /v1/models payload
+	fallback  *backend
+	backends  []*backend // ordered, deduped by URL
+	byModel   map[string]*backend
+	modelType map[string]string   // served model id → service type
+	byType    map[string]*backend // service type ("stt"/"tts") → first backend
+	// videoBackends is every distinct video backend, in discovery order. Video
+	// routes by model and must know when there is more than one to choose from.
+	videoBackends []*backend
+	manifestData  modelsResponse // pre-built /v1/models payload
 }
 
 // New builds a Router with no probe data — context lengths are unknown and
@@ -128,6 +132,9 @@ func NewWithProbe(m *manifest.Manifest, fallbackURL *url.URL, ctxLens map[string
 				// First backend of each non-LLM type wins. STT (and later
 				// TTS) endpoints route by type, not by model: the request is
 				// multipart, so we don't peek a JSON model field.
+				if svc.ServiceType() == "video" && !containsBackend(r.videoBackends, b) {
+					r.videoBackends = append(r.videoBackends, b)
+				}
 				if st := svc.ServiceType(); st != "llm" {
 					cloner := st == "tts" && hasFeature(svc.Features, "voice-cloning")
 					// The "tts" slot serves the Riva paths (/v1/audio/synthesize,
@@ -509,9 +516,14 @@ var videoClient = &http.Client{}
 // describing the resolved (snapped) parameters. The agent buffers the inbound
 // JSON, forwards it, and streams the MP4 straight back — inference.club owns the
 // request schema; the agent owns only the transport.
+//
+// The backend is the video service that serves the body's `model`, so two
+// video services on one agent (say ltx-2 and ltx-2.5) each get their own
+// traffic. A missing or unknown model goes to the only video service when
+// there is exactly one; with several it is refused (404) rather than rendered
+// by whichever was discovered first.
 func (r *Router) serveVideo(w http.ResponseWriter, req *http.Request) {
-	b, ok := r.byType["video"]
-	if !ok {
+	if len(r.videoBackends) == 0 {
 		http.Error(w, "no video service configured", http.StatusServiceUnavailable)
 		return
 	}
@@ -519,6 +531,15 @@ func (r *Router) serveVideo(w http.ResponseWriter, req *http.Request) {
 	_ = req.Body.Close()
 	if err != nil {
 		http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	b, errMsg := r.videoBackendFor(peekModel("application/json", body))
+	if b == nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]string{"message": errMsg, "type": "invalid_request_error", "code": "model_not_found"},
+		})
 		return
 	}
 	w.Header().Set("X-Inference-Club-Backend", b.name)
@@ -572,6 +593,42 @@ func (r *Router) serveVideo(w http.ResponseWriter, req *http.Request) {
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		log.Printf("video %s: stream error: %v", b.name, err)
 	}
+}
+
+// videoBackendFor picks the video backend for a request's model. It returns
+// nil and a message for the caller when several video services exist and the
+// model names none of them. r.videoBackends must be non-empty.
+func (r *Router) videoBackendFor(model string) (*backend, string) {
+	if model != "" && r.modelType[model] == "video" {
+		if b, ok := r.byModel[model]; ok {
+			return b, ""
+		}
+	}
+	if len(r.videoBackends) == 1 {
+		return r.videoBackends[0], ""
+	}
+	var served []string
+	for id, st := range r.modelType {
+		if st == "video" {
+			served = append(served, id)
+		}
+	}
+	sort.Strings(served)
+	list := strings.Join(served, ", ")
+	if model == "" {
+		return nil, "several video services are configured; the request must name a model (one of: " + list + ")"
+	}
+	return nil, fmt.Sprintf("no video service serves model %q (available: %s)", model, list)
+}
+
+// containsBackend reports whether list already holds b.
+func containsBackend(list []*backend, b *backend) bool {
+	for _, x := range list {
+		if x == b {
+			return true
+		}
+	}
+	return false
 }
 
 // MaxScrapeBodyBytes caps an inbound scrape request — just a URL plus a few

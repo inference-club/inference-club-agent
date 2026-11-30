@@ -297,6 +297,12 @@ change. Routing per type:
 | `audio-enhance` | `/v1/audio/enhance` |
 | `scrape` | `/v1/scrape` (URL → markdown) |
 
+Several `video` services can share one agent (say `ltx-2` and `ltx-2.5`): the
+agent sends `/v1/videos/generations` to the service whose `models` annotation
+lists the request's `model`. With a single video service a missing or unknown
+`model` still reaches it; with several, the request is refused with a 404 that
+lists the models on offer, rather than rendered by whichever was found first.
+
 ```yaml
 # image example (Qwen-Image 2.1 on the home cluster)
 metadata:
